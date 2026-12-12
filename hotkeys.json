@@ -16,6 +16,7 @@
   ],
   "show_top_bar": true,
   "top_bar_auto_hide": true,
+  "topmost": true,
   "hotkeys": {
     "play_pause": "ctrl+space",
     "seek_forward": "ctrl+right",
@@ -28,6 +29,8 @@
     "speed_reset": "ctrl+0",
     "browser_back": "ctrl+backspace",
     "toggle_top_bar": "insert",
-    "toggle_click_through": "ctrl+t"
+    "toggle_click_through": "ctrl+t",
+    "toggle_visibility": "ctrl+h",
+    "toggle_topmost": "ctrl+p"
   }
 }

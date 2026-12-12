@@ -6,8 +6,8 @@
 version_info = VSVersionInfo(
   ffi=FixedFileInfo(
     # filevers and prodvers should be always a tuple of four items: (1, 2, 3, 4)
-    filevers=(1, 0, 6, 0),
-    prodvers=(1, 0, 6, 0),
+    filevers=(1, 0, 8, 0),
+    prodvers=(1, 0, 8, 0),
     # Contains a bitwise combination of the file's flags
     mask=0x3f,
     flags=0x0,
@@ -27,12 +27,12 @@ version_info = VSVersionInfo(
           u'040904B0',
           [StringStruct(u'CompanyName', u''),
           StringStruct(u'FileDescription', u'跟跑助手'),
-          StringStruct(u'FileVersion', u'1.0.6.0'),
+          StringStruct(u'FileVersion', u'1.0.8.0'),
           StringStruct(u'InternalName', u'跟跑助手'),
           StringStruct(u'LegalCopyright', u''),
           StringStruct(u'OriginalFilename', u'跟跑助手.exe'),
           StringStruct(u'ProductName', u'跟跑浏览器'),
-          StringStruct(u'ProductVersion', u'1.0.6')])
+          StringStruct(u'ProductVersion', u'1.0.8')])
       ]),
     VarFileInfo([VarStruct(u'Translation', [0x0409, 0x04B0])])
   ]

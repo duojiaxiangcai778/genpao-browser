@@ -1,4 +1,4 @@
-"""跟跑浏览器 - V1.0.6
+"""跟跑浏览器 - V1.0.8
 核心能力：用 Windows 原生 RegisterHotKey API 注册全局热键，
 解决 Edge/WebView2 焦点下键盘钩子容易被吞的问题。
 V1.0.4 优化：修复首次打开崩溃卡死问题（WebView2 异常保护+多实例互斥锁+原子写入）。
@@ -7,7 +7,17 @@ V1.0.5 重构：WebView2 缓存目录前置到 %LOCALAPPDATA%（exe 黑屏修复
 V1.0.6 修复：首次启动（window_state 为空）时窗口从未收到尺寸变化，WebView2 渲染表面
 停在创建时的旧尺寸 → 整窗只剩背景色的"白屏"（页面其实已加载）。现在无论有无保存状态
 都会应用一次窗口几何，尺寸未变则抖动 2px 强制刷新；并把 pywebview 自身日志接入
-debug.log（此前只写 stderr，打包后白屏没有任何线索）。"""
+debug.log（此前只写 stderr，打包后白屏没有任何线索）。
+V1.0.7 修复：倍速热键按了没反应/永远只有 1.0x —— 注入脚本里的"默认倍速保护"用
+MutationObserver + setInterval(3s) 无条件把 playbackRate 改回 1.0，而 B 站等站点
+每秒都在改 DOM，所以倍速在设置后不到一秒就被抹掉。现在只认 loadstart/loadedmetadata
+（真正换了一段媒体）时才归一到 1.0x，用户手动调的倍速不再被覆盖。
+V1.0.7 新增：Ctrl+H 一键隐藏 / 再现窗口（隐藏前自动存一次窗口位置）。
+V1.0.8 新增：强制置顶（Ctrl+P 一键开/关，侧栏 📌 与设置勾选同一开关）。
+V1.0.8 修复：置顶其实一直没生效——旧版延迟置顶用纯 Win32 SetWindowPos，会被 WinForms
+按自己的 TopMost 状态回写（日志里的"置顶最终未生效"）。现在改成在窗口自己的 UI 线程里
+改 Form.TopMost，并且必须走一次真实状态翻转（True→False→True）才会被抬进置顶带；
+验证同时看样式位与 z 序置顶带。隐藏/显示（Ctrl+H）恢复时走同一条通道。"""
 # ---- 环境初始化：必须在 import webview 之前执行（exe 打包黑屏修复）----
 import os
 import sys
@@ -28,8 +38,41 @@ os.environ["WEBVIEW2_USER_DATA_FOLDER"] = _WB2_DATA_DIR
 #    exe 内 WebView2 渲染进程挂起 → 黑屏。交给 WebView2 自动降级。
 os.environ.pop("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", None)
 
+# 2.1 自愈重试的"换环境重来"策略（2026-10-16）：
+#     WebView2 控制器创建失败（值不在预期的范围内）在本机是"看机器当时状态"的偶发故障，
+#     光靠等几秒重来没用，所以让重试本身换条件：
+#       第 1 次：同正常启动
+#       第 2 次起：关掉 GPU 合成（--disable-gpu），排除显卡 / 全屏游戏 / 录制软件抢资源的因素
+#       第 3 次起：再换一份全新的浏览器数据目录，绕开 profile 或浏览器进程残留导致的失败
+#     次数来自自愈重启标记（%TEMP% 下的 genpao_last_restart.txt，内容"次数 时间戳"）。
+import pathlib as _pathlib
+_RETRY_N = 0
+try:
+    _marker = _pathlib.Path(os.environ.get("TEMP") or os.environ.get("TMP") or ".") / "genpao_last_restart.txt"
+    if _marker.exists():
+        _fields = _marker.read_text(encoding="utf-8").split()
+        if len(_fields) >= 2:
+            _RETRY_N = int(_fields[0])
+except Exception:
+    _RETRY_N = 0
+if _RETRY_N >= 2:
+    os.environ["WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"] = "--disable-gpu --disable-gpu-compositing"
+if _RETRY_N >= 3:
+    _WB2_DATA_DIR = _WB2_DATA_DIR + "_retry"
+    os.environ["WEBVIEW2_USER_DATA_FOLDER"] = _WB2_DATA_DIR
+
 # 3. 固定使用 EdgeChromium 后端
 os.environ["PYWEBVIEW_GUI"] = "edgechromium"
+
+# 4. 清掉 PyInstaller 单文件版"传承"给子进程的解压目录变量。
+#    引导器把解压目录地址放进我们的环境变量（_PYI_APPLICATION_HOME_DIR / _PYI_ARCHIVE_FILE），
+#    只要本进程不主动清，任何由本进程拉起的实例都会**跳过自己的解压、复用它**；而本进程一退出，
+#    引导器就把那个目录删掉 → 新实例缺文件（.NET / WebView2 起不来、黑窗）。
+#    2026-10-16 现场日志实证：自愈重启出来的实例 _MEIPASS 与上一个实例是同一个目录，且只剩 19 个文件。
+#    清掉之后，重启出来的实例会自己解压一份干净的。
+_PYI_LEFTOVER = [v for v in ("_PYI_APPLICATION_HOME_DIR", "_PYI_ARCHIVE_FILE") if v in os.environ]
+for _v in _PYI_LEFTOVER:
+    os.environ.pop(_v, None)
 
 # ---- 以下为标准库导入 ----
 import ctypes
@@ -37,7 +80,9 @@ import ctypes.wintypes
 import json
 import logging
 import os
+import pathlib
 import queue
+import shutil
 import subprocess
 import sys
 import threading
@@ -107,16 +152,331 @@ def _is_frozen():
 _APP_DIR = os.path.dirname(sys.executable if _is_frozen() else __file__)
 
 
+def _icon_file():
+    """返回程序图标（icon.ico）的路径，找不到返回 None。
+
+    2026-10-18 用户反馈："任务栏和软件表头都是默认头像"：源码模式跑的是 pythonw.exe，
+    pywebview 在没给图标时会用 `ExtractIconW(sys.executable)` 去抠**解释器**的图标，
+    于是标题栏/任务栏都是 Python 图标。修法是把 icon.ico 交给 `pywebview.start(icon=...)`
+    （winforms 平台会执行 `Form.Icon = Icon(path)`，标题栏与任务栏一起生效）。
+    搜索顺序：exe/源码同目录 → PyInstaller 解压目录（datas 里带了才有）。
+    """
+    for base in (_APP_DIR, getattr(sys, "_MEIPASS", "")):
+        if not base:
+            continue
+        p = os.path.join(base, "icon.ico")
+        if os.path.exists(p):
+            return p
+    return None
+
+
+# ====================== WebView2 初始化失败的自愈 ======================
+# 症状：窗口正常弹出、标题栏正常，客户区只有背景色（"黑窗"），日志里伴随
+#   "WebView2 initialization failed with exception: 值不在预期的范围内。"
+# 这是 WebView2 创建控制器（CreateCoreWebView2ControllerAsync）时的偶发失败，
+# 发生在任何页面/注入代码运行之前，同一进程里没有重建控制器的官方接口，
+# 最可靠的恢复是立刻换个进程重开（新进程里几乎必然成功）。
+_TMP_DIR = os.environ.get("TEMP") or os.environ.get("TMP") or _APP_DIR
+_RESTART_MARKER = pathlib.Path(_TMP_DIR) / "genpao_last_restart.txt"
+_RETRY_MAX = 3            # 首次失败后最多自动重启几次
+_RETRY_WINDOW = 180.0     # 秒：这段时间里的失败算同一轮，继续重试；超时算新的一轮
+_RESTART_KEEP_LOG_WINDOW = 180.0  # 秒：这段时间内的日志改为追加，保住黑窗现场
+_app_mutex_handle = None  # __main__ 里赋值；重启前必须先释放，否则新实例被判"已在运行"
+_restart_in_progress = False
+
+
+def _read_retry_state():
+    """读重启标记，返回 (已重启次数, 该标记的年龄秒数)；没有/读不出返回 (0, None)。"""
+    try:
+        if not _RESTART_MARKER.exists():
+            return 0, None
+        parts = _RESTART_MARKER.read_text(encoding="utf-8").split()
+        if not parts:
+            return 0, None
+        if len(parts) >= 2:
+            attempt, ts = int(parts[0]), float(parts[1])
+        else:
+            attempt, ts = 0, float(parts[0])   # 兼容只有时间戳的旧格式
+        return attempt, max(0.0, time.time() - ts)
+    except Exception:
+        return 0, None
+
+
+def _retry_startup_delay():
+    """重试实例开窗前先等一会儿：让上一个进程和它的 WebView2 浏览器子进程彻底退出，
+    也给杀软留出扫完这次解压包的时间（实测某台机器的腾讯电脑管家会在解压后
+    逐文件同步扫描，最长一次 600ms+，期间句柄被占，.NET/WebView2 加载会失败）。
+    正常启动（没有标记）返回 0，不受影响。"""
+    attempt, age = _read_retry_state()
+    if age is None or age > _RETRY_WINDOW or attempt <= 0:
+        return 0.0
+    return float(min(2 + attempt * 4, 14))
+
+
+def _notify_retry(attempt, seconds):
+    """重试等待期间给个看得见的提示：自带超时的消息框，到点自己关，不用点。"""
+    text = (f"内置浏览器启动失败，正在自动重试（第 {attempt}/{_RETRY_MAX} 次）…\n\n"
+            f"约 {seconds:.0f} 秒后自动继续，请勿手动重开。\n\n"
+            "如果当前正在全屏游戏/演示，按一下 Win 键（或 Alt+Tab）切回桌面，"
+            "重试成功率更高。")
+    try:
+        ctypes.windll.user32.MessageBoxTimeoutW(
+            None, text, "跟跑助手 · 自动重试", MB_OK | MB_ICONINFORMATION | MB_TOPMOST,
+            0, int(seconds * 1000),
+        )
+    except Exception:
+        time.sleep(seconds)
+
+
+def _check_runtime_files():
+    """打包版启动前自检：解压目录里关键文件是否齐全。
+
+    一次性解压 exe 很容易被杀软扫描打断/占用，出现"解压不全"（实测见过只剩 19 个
+    文件的 _MEI 目录），表现就是 .NET 运行时建不起来或 WebView2 初始化失败。
+    缺失时走自愈重试（重试会重新解压一份）。返回缺失文件列表（空 = 正常）。
+    """
+    if not _is_frozen():
+        return []
+    base = getattr(sys, "_MEIPASS", None)
+    if not base:
+        return []
+    need = [
+        os.path.join("webview", "lib", "Microsoft.Web.WebView2.Core.dll"),
+        os.path.join("webview", "lib", "runtimes", "win-x64", "native", "WebView2Loader.dll"),
+        os.path.join("pythonnet", "runtime", "Python.Runtime.dll"),
+    ]
+    return [n for n in need if not os.path.exists(os.path.join(base, n))]
+
+
+def _desktop_state():
+    """返回 SHQueryUserNotificationState：2=全屏程序/演示中、3=独占全屏游戏、4=投影中、1/5=正常。
+    实测（2026-10-16）：全屏/独占状态下创建 WebView2 控制器会抛"值不在预期的范围内" → 黑窗。"""
+    try:
+        st = ctypes.c_int(0)
+        ctypes.windll.shell32.SHQueryUserNotificationState(ctypes.byref(st))
+        return int(st.value)
+    except Exception:
+        return 1
+
+
+def _wait_for_normal_desktop(max_rounds=4, round_seconds=5):
+    """**只记一句日志，不再拦启动**（2026-10-18 按用户反馈改）。
+
+    旧版：全屏程序/独占全屏在前台时（state=2/3/4），每 5 秒弹一个置顶提示框、最多 4 轮，
+    让用户"先切回桌面再启动"。用户原话："这个情况就不应该出现，我之前全屏也找常用啊"。
+    而且回看排查记录：当年"用户启动黑屏"的真凶是**自己提权重启导致的双实例** +
+    **杀软扫描单文件解压缺文件**（都已在 V1.0.7 修掉/规避），全屏只是候选因素、不是充要条件
+    （实测全屏在前台直接启动也能正常起）。所以现在照常启动：
+      * 起得来 → 相安无事，日志里留一行桌面状态备用；
+      * 真起不来 → 走 _try_self_heal 自愈重试，那时才提示"按 Win 键切回桌面"（见 _notify_retry）。
+    """
+    state = _desktop_state()
+    if state in (2, 3, 4):
+        _log(f"桌面状态={state}（全屏程序/独占全屏/投影在前台），仍照常启动"
+             "（起不来会自动重试，必要时再切回桌面）")
+    return True
+
+
+def _get_any_main_hwnd():
+    """诊断用：找标题为"跟跑助手"的可见顶层窗口句柄（找不到返回 0）。"""
+    try:
+        found = []
+        WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.wintypes.HWND, ctypes.wintypes.LPARAM)
+
+        def _cb(h, _):
+            buf = ctypes.create_unicode_buffer(256)
+            ctypes.windll.user32.GetWindowTextW(h, buf, 256)
+            if buf.value == "跟跑助手" and ctypes.windll.user32.IsWindowVisible(h):
+                found.append(h)
+            return True
+
+        ctypes.windll.user32.EnumWindows(WNDENUMPROC(_cb), 0)
+        return found[0] if found else 0
+    except Exception:
+        return 0
+
+
+def _is_admin_safe():
+    """是否以管理员权限运行（失败时按 False 处理，宁可走常规分支）。"""
+    try:
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception:
+        return False
+
+
+def _log_startup_diagnostics(reason):
+    """失败时把关键现场一次性写进日志，下次不用猜：解压目录是否存在、里面有多少文件、
+    PyInstaller 传下来的环境变量是什么、临时目录在哪、是不是管理员。"""
+    try:
+        base = getattr(sys, "_MEIPASS", None)
+        parts = [f"原因={reason}", f"frozen={_is_frozen()}", f"_MEIPASS={base}"]
+        if base:
+            try:
+                if os.path.isdir(base):
+                    n = sum(len(fs) for _, _, fs in os.walk(base))
+                    parts.append(f"解压目录文件数={n}")
+                else:
+                    parts.append("解压目录不存在")
+            except Exception as e:
+                parts.append(f"统计解压目录失败={e!r}")
+        for v in ("_PYI_APPLICATION_HOME_DIR", "_PYI_ARCHIVE_FILE", "_MEIPASS", "_MEIPASS2"):
+            parts.append(f"{v}={os.environ.get(v)!r}")
+        parts.append(f"TEMP={os.environ.get('TEMP')!r}")
+        try:
+            parts.append("管理员=" + str(bool(ctypes.windll.shell32.IsUserAnAdmin())))
+        except Exception:
+            pass
+        parts.append(f"exe={sys.executable}")
+        parts.append(f"桌面状态={_desktop_state()}（2/3/4=全屏程序/独占全屏/投影）")
+        try:
+            hwnd = _get_any_main_hwnd()
+            if hwnd:
+                dpi = ctypes.windll.user32.GetDpiForWindow(hwnd)
+                ex = ctypes.windll.user32.GetWindowLongW(hwnd, -20)
+                fg = ctypes.windll.user32.GetForegroundWindow()
+                cls = ctypes.create_unicode_buffer(128)
+                ctypes.windll.user32.GetClassNameW(fg, cls, 128)
+                parts.append(f"hwnd=0x{hwnd:X} dpi={dpi} exstyle=0x{ex & 0xffffffff:08x}"
+                             f" 前台窗口类={cls.value}")
+        except Exception as _e:
+            parts.append(f"窗口信息读取失败={_e!r}")
+        _log("启动失败现场: " + " | ".join(parts))
+    except Exception:
+        pass
+
+
+def _try_self_heal(reason):
+    """黑窗 / 启动失败的统一补救。返回 True = 已经起了新实例（调用方应尽快退出），
+    返回 False = 这次救不了（已经弹框说明原因）。"""
+    global _restart_in_progress, _app_mutex_handle
+    if _restart_in_progress:
+        return False
+    _restart_in_progress = True
+    _log_startup_diagnostics(reason)
+    prev, age = _read_retry_state()
+    same_round = age is not None and age <= _RETRY_WINDOW
+    if same_round and prev >= _RETRY_MAX:
+        _log(f"已自动重试 {prev} 次仍然失败，不再重启（{reason}）")
+        elev_hint = ""
+        try:
+            if ctypes.windll.shell32.IsUserAnAdmin():
+                elev_hint = ("\n\n注意：当前是以管理员身份运行的。本软件不需要管理员权限；"
+                             "而且“管理员运行 + 窗口置顶”是 WebView2 的已知 bug"
+                             "（官方 issue #486，会黑屏/启动失败）。"
+                             "请关掉本窗口，改用普通方式双击运行。")
+        except Exception:
+            pass
+        _messagebox_w(
+            "内置浏览器启动失败",
+            f"跟跑助手连续多次都无法启动内置浏览器。\n\n原因：{reason}\n\n"
+            f"已经自动重试了 {prev} 次。常见原因：\n"
+            "  · 安全软件（腾讯电脑管家等）拦住了软件的临时解压文件\n"
+            "  · Microsoft Edge WebView2 Runtime 损坏或缺失\n"
+            "  · 有独占全屏的游戏 / 显卡驱动异常 / 多屏或 DPI 变化\n\n"
+            "建议按顺序试：\n"
+            "  1) 在安全软件里把本软件所在文件夹加入信任区/白名单，再重开\n"
+            "  2) 重启电脑后再打开\n"
+            "  3) 仍不行就把同目录 debug.log 发给开发者（已保留失败现场）" + elev_hint,
+            MB_OK | MB_ICONERROR | MB_TOPMOST,
+        )
+        _restart_in_progress = False
+        return False
+    attempt = (prev + 1) if same_round else 1
+    _log(f"检测到{reason}，第 {attempt}/{_RETRY_MAX} 次自动重启")
+    try:
+        _RESTART_MARKER.write_text(f"{attempt} {time.time()}", encoding="utf-8")
+    except Exception:
+        pass
+    if _app_mutex_handle:
+        try:
+            ctypes.windll.kernel32.CloseHandle(_app_mutex_handle)
+        except Exception:
+            pass
+        _app_mutex_handle = None
+    if not _restart_self():
+        _log("自动重启失败，未起新实例")
+        _restart_in_progress = False
+        return False
+    return True
+
+
+def _restart_self():
+    """重开自身，成功返回 True。打包版用 os.startfile：ShellExecute 起独立进程，
+    不继承本进程的启动显示状态（避免"隐藏/最小化启动"传染给新窗口）。"""
+    if not _is_frozen():
+        _log("（开发模式不自动重启，请手动重开一次）")
+        return False
+    try:
+        os.startfile(sys.executable)
+        return True
+    except Exception as e:
+        _log(f"自动重启失败: {e}")
+        return False
+
+
+def _log_file_mode():
+    """刚自动重启过就用追加模式（别把黑窗现场覆盖掉），否则每次启动新开一份日志。"""
+    _, age = _read_retry_state()
+    if age is not None and age < _RESTART_KEEP_LOG_WINDOW:
+        return "a"
+    return "w"
+
+
+class _WebView2InitFailureHandler(logging.Handler):
+    """把 pywebview 打出的初始化失败日志当黑窗信号，交给 _try_self_heal 重试。
+
+    覆盖已知三种早期失败：WebView2 控制器创建失败、WebView2 环境创建失败、
+    .NET 运行时（coreclr）建不起来——最后这种是解压包被杀软扫描打断的典型症状。"""
+
+    _NEEDLES = ("WebView2 initialization failed",
+                "Failed to create WebView2 environment",
+                "Failed to create a .NET runtime")
+
+    def emit(self, record):
+        try:
+            blob = record.getMessage() or ""
+            if record.exc_info:
+                blob += " " + "".join(logging.Formatter().formatException(record.exc_info))
+            if not any(n in blob for n in self._NEEDLES):
+                return
+            if _try_self_heal("内置浏览器初始化失败（黑窗）"):
+                time.sleep(0.5)
+                os._exit(0)
+        except Exception:
+            pass
+
+
 try:
     import webview as pywebview
     from pynput import keyboard  # 仅 HotkeyRecorder 使用
 except ImportError as _ie:
+    # 兜底：源码模式若被"没装依赖的 Python"接管（例如直接双击 main.py，系统 Python 没有 webview），
+    # 自动改用开发/打包用的虚拟环境 Python 重启一次（源码版启动器用的就是它）。
+    try:
+        import subprocess as _sp
+        _VENV_PYW = r"D:\D\PythonBuildEnv\venvs\genpao-browser\Scripts\pythonw.exe"
+        _me = os.path.abspath(sys.executable).lower()
+        if (not _is_frozen()) and os.path.exists(_VENV_PYW) and _me != _VENV_PYW.lower():
+            _env = dict(os.environ)
+            _cfg = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "源码版配置", "hotkeys.json")
+            if os.path.exists(_cfg):
+                _env["GENPAO_CONFIG"] = os.path.abspath(_cfg)
+            _sp.Popen([_VENV_PYW, os.path.abspath(__file__)] + sys.argv[1:],
+                      cwd=os.path.dirname(os.path.abspath(__file__)), env=_env)
+            sys.exit(0)
+    except Exception:
+        pass
     import traceback
+    import time as _time   # 注意：模块级的 import time 在这段之后，这里必须自己导入
     _err_path = os.path.join(os.path.dirname(sys.executable if getattr(sys, "frozen", False) else __file__), "debug.log")
     with open(_err_path, "a", encoding="utf-8") as _f:
-        _f.write(f"[{time.strftime('%H:%M:%S')}] FATAL: 缺少必要依赖: {_ie}\n")
+        _f.write(f"[{_time.strftime('%H:%M:%S')}] FATAL: 缺少必要依赖: {_ie}\n")
         _f.write(traceback.format_exc() + "\n")
-    _messagebox_w("环境缺失", f"缺少必要依赖: {_ie}\n\n请确保已安装所有依赖。", MB_OK | MB_ICONERROR | MB_TOPMOST)
+    _messagebox_w("环境缺失",
+                  f"缺少必要依赖: {_ie}\n\n"
+                  "请用「启动跟跑助手-源码版.bat」启动（它会自动使用装了依赖的 Python 环境），\n"
+                  "或者用 exe 版（启动跟跑助手.bat）。",
+                  MB_OK | MB_ICONERROR | MB_TOPMOST)
     sys.exit(1)
 
 LOG_PATH = os.path.join(_APP_DIR, "debug.log")
@@ -124,7 +484,7 @@ _config_write_lock = threading.Lock()  # 配置写入互斥锁
 _logger = logging.getLogger("跟跑浏览器")
 _logger.setLevel(logging.DEBUG)
 if not _logger.handlers:
-    fh = logging.FileHandler(LOG_PATH, encoding="utf-8", mode="w")
+    fh = logging.FileHandler(LOG_PATH, encoding="utf-8", mode=_log_file_mode())
     fh.setLevel(logging.DEBUG)
     sh = logging.StreamHandler()
     sh.setLevel(logging.DEBUG)
@@ -139,6 +499,8 @@ if not _logger.handlers:
     _pw_logger = logging.getLogger("pywebview")
     _pw_logger.setLevel(logging.DEBUG)
     _pw_logger.addHandler(fh)
+    # 同一路日志再挂一个"初始化失败"哨兵：黑窗时自动重启一次（见文件上方说明）
+    _pw_logger.addHandler(_WebView2InitFailureHandler())
 
 def _log(msg): _logger.info(msg)
 def _logd(msg): _logger.debug(msg)
@@ -149,6 +511,9 @@ DEFAULT_CONFIG = {
     "lock_aspect_ratio": True,      # 拖动窗口时锁定 16:9 比例
     "opacity_levels": [1.0, 0.9, 0.8, 0.7, 0.6, 0.5, 0.4, 0.3, 0.2, 0.1],
     "show_top_bar": True, "top_bar_auto_hide": True,
+    # 窗口是否始终置顶（"强制置顶"，运行中可用 Ctrl+P 切换，会写回这里）。
+    # 建窗时就按它设置（on_top=...）——这条路上不碰任何跨线程 .NET 调用。
+    "topmost": True,
     "hotkeys": {
         "play_pause": "ctrl+space", "seek_forward": "ctrl+right", "seek_backward": "ctrl+left",
         "adjust_opacity_up": "ctrl+up", "adjust_opacity_down": "ctrl+down",
@@ -156,6 +521,8 @@ DEFAULT_CONFIG = {
         "speed_up": "ctrl++", "speed_down": "ctrl+-", "speed_reset": "ctrl+0",
         "browser_back": "ctrl+backspace", "toggle_top_bar": "insert",
         "toggle_click_through": "ctrl+t",
+        "toggle_visibility": "ctrl+h",
+        "toggle_topmost": "ctrl+p",
     }
 }
 
@@ -298,8 +665,9 @@ class RegisterHotkeyManager:
         app = app_ref_fn()
         if app is None:
             return
-        if action_name in ("show_settings", "open_settings") and app.is_settings_opened:
-            return
+        # 注意：这里不再按 app.is_settings_opened 提前 return——那个标志位一旦因为窗口
+        # 被强杀/建到一半而变脏，设置热键会彻底失效（按了像没反应）。去重交给 Tk 侧：
+        # _poll 里按"窗口是否真的还活着"判断并兜底清理。
         real_act = "open_settings" if action_name == "show_settings" else action_name
         # 队列上限保护：超过 50 个丢弃最早的，防止内存堆积
         if _action_queue.qsize() > 50:
@@ -327,7 +695,9 @@ def _validate_hotkey(combo):
 # ====================== 主程序 ======================
 
 class BrowserApp:
-    CONFIG_FILE = os.path.join(_APP_DIR, "hotkeys.json")
+    # 配置文件位置：默认在 exe/源码同目录；可用环境变量 GENPAO_CONFIG 指到别处
+    # （源码版启动器用它把配置放到独立位置，免得把"本机窗口位置"写进发布用配置里）
+    CONFIG_FILE = os.environ.get("GENPAO_CONFIG") or os.path.join(_APP_DIR, "hotkeys.json")
 
     def __init__(self):
         self.config = self._load_config()
@@ -344,6 +714,9 @@ class BrowserApp:
         self._seek_accum = 0          # 快进/退累计偏移（毫秒合并用）
         self._seek_flush_scheduled = None  # 下次刷新时间（time.time）
         self._click_through = False   # 鼠标穿透状态
+        self._topmost_wanted = bool(self.config.get("topmost", DEFAULT_CONFIG["topmost"]))
+        self._window_hidden = False   # 窗口是否被"隐藏/显示"热键收起
+        self._hidden_at = 0.0         # 隐藏时刻（用于判断是否需要刷新渲染表面）
         self._pending_actions = []    # 窗口就绪前缓存的热键动作
         self._pending_lock = threading.Lock()  # pending_actions 线程安全锁
         self._window_ready = False    # WebView2 窗口是否已就绪
@@ -358,7 +731,9 @@ class BrowserApp:
             self._write_config(DEFAULT_CONFIG)
             return json.loads(json.dumps(DEFAULT_CONFIG))
         try:
-            with open(self.CONFIG_FILE, "r", encoding="utf-8") as f:
+            # utf-8-sig：同时兼容"无 BOM"和"带 BOM"（记事本、PowerShell 写出的 JSON 都带 BOM，
+            # 按 utf-8 读会抛异常 → 静默退回默认配置，用户改的设置会看起来"没生效"）
+            with open(self.CONFIG_FILE, "r", encoding="utf-8-sig") as f:
                 data = json.load(f)
             for k, v in DEFAULT_CONFIG.items():
                 if k not in data:
@@ -378,6 +753,7 @@ class BrowserApp:
                     data[k] = DEFAULT_CONFIG[k]
             # 清理已删除的键
             data["hotkeys"].pop("toggle_ghost", None)
+            data.pop("topmost_mode", None)   # V1.0.8 起置顶时机固定为"建窗时设置"
             return data
         except Exception:
             return json.loads(json.dumps(DEFAULT_CONFIG))
@@ -414,6 +790,9 @@ class BrowserApp:
             if old_mgr._thread:
                 old_mgr._thread.join(timeout=2)
             _hotkey_manager = _build_hotkey_manager(self)
+        # 强制置顶开关：设置界面里改完立即生效
+        self._topmost_wanted = bool(new_cfg.get("topmost", DEFAULT_CONFIG["topmost"]))
+        self._apply_topmost_async(self._topmost_wanted, source="设置保存")
         self._inject_bar()
         _log("配置已应用")
 
@@ -434,6 +813,9 @@ class BrowserApp:
         "f11": "F11", "f12": "F12",
     }
 
+    # 主窗口标题（_get_hwnd 的候选校验要用它：pywebview 还有个空标题的隐藏窗口）
+    MAIN_TITLE = "跟跑助手"
+
     # 顶部横条定义（高频实时控制 + 网址跳转）
     TOP_BAR_DEFS = [
         ("play_pause",        "⏯", "播放",   "播放/暂停视频"),
@@ -446,6 +828,7 @@ class BrowserApp:
         ("adjust_opacity_up",   "📈", "透明+", "提高窗口透明度"),
         ("adjust_opacity_down", "📉", "透明-", "降低窗口透明度"),
         ("toggle_click_through", "🔒", "穿透", "切换鼠标穿透模式（Ctrl+T）"),
+        ("toggle_topmost",      "📌", "置顶", "强制置顶：让窗口始终在最上层（Ctrl+P）"),
         ("open_settings",     "⚙",  "设置",   "打开设置面板"),
     ]
 
@@ -503,6 +886,9 @@ class BrowserApp:
         /* 穿透状态呼吸动画 */
         @keyframes gt-pulse { 0%,100% { opacity: 1; transform: scale(1); box-shadow: 0 0 0 0 rgba(166,227,161,0.4); } 50% { opacity: 0.65; transform: scale(1.08); box-shadow: 0 0 12px 3px rgba(166,227,161,0.35); } }
         .gt-clickthrough-active { animation: gt-pulse 1s infinite; }
+        /* 置顶中：只在图标上做呼吸，避免和穿透按钮抢注意力 */
+        @keyframes gt-pin-pulse { 0%,100% { opacity: 1; box-shadow: 0 0 0 0 rgba(137,180,250,0.4); } 50% { opacity: 0.7; box-shadow: 0 0 8px 2px rgba(137,180,250,0.35); } }
+        .gt-topmost-active .gt-icon { animation: gt-pin-pulse 1.6s infinite; }
         /* 响应式 */
         @media (max-width: 650px) { .gt-label, .gt-key { display: none; } .gt-bar-item { padding: 5px 10px; } }
         @media (max-width: 520px) { .gt-url-input { width: 140px; } }
@@ -577,6 +963,8 @@ class BrowserApp:
             hotkey_raw  = hk_cfg.get(act, "")
             hotkey_disp = self._format_hotkey_display(hotkey_raw)
             extra_cls = " gt-clickthrough-active" if (act == "toggle_click_through" and self._click_through) else ""
+            if act == "toggle_topmost" and self._topmost_wanted:
+                extra_cls = " gt-topmost-active"
             left_html += (
                 f'<div class="gt-leftbar-item{extra_cls}" data-action="{act}" title="{title}">'
                 f'<span class="gt-icon">{icon}</span>'
@@ -661,6 +1049,9 @@ class BrowserApp:
                 // 穿透按钮初始颜色
                 var ctBtn=lbar.querySelector('.gt-leftbar-item[data-action="toggle_click_through"]');
                 if(ctBtn)ctBtn.style.color='#f38ba8';
+                // 置顶按钮初始颜色（绿=置顶中，红=未置顶）
+                var tmBtn=lbar.querySelector('.gt-leftbar-item[data-action="toggle_topmost"]');
+                if(tmBtn)tmBtn.style.color='{("#a6e3a1" if self._topmost_wanted else "#f38ba8")}';
                 // 默认收起（只露细边暗示存在）
                 lbar.classList.add('gt-collapsed');
                 {auto_hide_js}
@@ -668,7 +1059,7 @@ class BrowserApp:
             inject();
         }})();"""
         try:
-            self.window.evaluate_js(js)
+            self._js_bg(js)
             self._bar_visible = False
             _logd("_inject_bar JS 已投递（顶部横条+左侧边栏）")
         except Exception as e:
@@ -680,7 +1071,7 @@ class BrowserApp:
             return
         self._bar_visible = not self._bar_visible
         try:
-            self.window.evaluate_js(
+            self._js_bg(
                 f"""var bar=document.getElementById('__gt_bar');
                 var lbar=document.getElementById('__gt_leftbar');
                 if(bar){{bar.classList.toggle('gt-hide', {str(not self._bar_visible).lower()});}}
@@ -702,7 +1093,7 @@ class BrowserApp:
         if not self.window:
             return
         try:
-            self.window.evaluate_js(
+            self._js_bg(
                 "var b=document.getElementById('__gt_bar');if(b)b.remove();"
                 "var l=document.getElementById('__gt_leftbar');if(l)l.remove();"
                 "var s=document.getElementById('__gt_bar_style');if(s)s.remove();"
@@ -735,7 +1126,8 @@ class BrowserApp:
 
         # 仅依赖 HWND 的操作：有 HWND 就执行，不取 _window_ready
         elif action in ("adjust_opacity_up", "adjust_opacity_down",
-                        "toggle_click_through"):
+                        "toggle_click_through", "toggle_visibility",
+                        "toggle_topmost"):
             if not hwnd:
                 with self._pending_lock:
                     self._pending_actions.append(action)
@@ -790,15 +1182,16 @@ class BrowserApp:
                 self._osd("倍速重置 1.0x")
             elif action == "browser_back":
                 if self.window:
-                    try:
-                        self.window.evaluate_js("history.back()")
-                        self._osd("浏览器后退")
-                    except Exception as e:
-                        _logd(f"browser_back error: {e}")
+                    self._js_bg("history.back()")
+                    self._osd("浏览器后退")
             elif action == "toggle_top_bar":
                 self._toggle_bar()
             elif action == "toggle_click_through":
                 self._toggle_click_through()
+            elif action == "toggle_visibility":
+                self._toggle_visibility()
+            elif action == "toggle_topmost":
+                self._toggle_topmost()
         except Exception as e:
             _log(f"_dispatch error ({action}): {e}")
 
@@ -830,38 +1223,47 @@ class BrowserApp:
     def _js(self, expr):
         if not self.window:
             return
-        try:
-            self.window.evaluate_js(f"""(function(){{
-                var vs=document.querySelectorAll('video');if(!vs.length)return;
-                var v=Array.from(vs).sort(function(a,b){{
-                    var ap=!a.paused,bp=!b.paused;
-                    if(ap&&!bp)return-1;if(!ap&&bp)return 1;
-                    return(b.videoWidth*b.videoHeight)-(a.videoWidth*a.videoHeight);
-                }})[0];
-                if(v){{{expr}}}
-            }})();""")
-        except Exception as e:
-            _logd(f"_js error: {e}")
+        self._js_bg(f"""(function(){{
+            var vs=document.querySelectorAll('video');if(!vs.length)return;
+            var v=Array.from(vs).sort(function(a,b){{
+                var ap=!a.paused,bp=!b.paused;
+                if(ap&&!bp)return-1;if(!ap&&bp)return 1;
+                return(b.videoWidth*b.videoHeight)-(a.videoWidth*a.videoHeight);
+            }})[0];
+            if(v){{{expr}}}
+        }})();""")
 
     def _js_safe(self, js_code):
-        """带超时保护的 evaluate_js 包装，防止 WebView2 阻塞卡死主线程。"""
+        """后台执行 JS。名字保留，语义见 _js_bg：绝不阻塞调用线程。
+
+        以前是"起线程 + join(2s)"：虽然不会永久挂死，但仍会把 Tk 线程/热键线程
+        拖住最多 2 秒（B 站页面忙的时候每次都撞满）——设置窗白屏卡死、连按热键
+        像失灵就是这么来的。现在只投递、不等结果。
+        """
+        self._js_bg(js_code)
+
+    def _js_bg(self, js_code):
+        """后台执行 JS：不 join、绝不阻塞调用线程（调用方可能是 Tk 线程或热键线程）。
+
+        为什么不能直接 evaluate_js：pywebview 的 JS 调用要回到主线程(WinForms)完成，
+        主线程正忙（B 站页面在渲染/跑脚本）时调用方会被挂住——Tk 线程被挂住就表现为
+        "设置窗口卡死/白屏、按钮全没反应"，热键线程被挂住就表现为"其他快捷键都不响应"。
+        """
         if not self.window:
             return
-        import threading as _th
-        result = [None]
         def _run():
+            t0 = time.time()
             try:
                 self.window.evaluate_js(js_code)
-                result[0] = True
+                dt = time.time() - t0
+                if dt > 2.0:
+                    _logd(f"_js_bg 慢调用（主线程忙）: {dt:.1f}s")
             except Exception as e:
-                result[0] = e
-        t = _th.Thread(target=_run, daemon=True)
-        t.start()
-        t.join(timeout=2.0)
-        if t.is_alive():
-            _logd("_js_safe 超时: WebView2 evaluate_js 阻塞超过 2s")
-        elif isinstance(result[0], Exception):
-            _logd(f"_js_safe error: {result[0]}")
+                _logd(f"_js_bg error: {e}")
+        try:
+            threading.Thread(target=_run, daemon=True, name="JsBg").start()
+        except Exception as e:
+            _logd(f"_js_bg 起线程失败: {e}")
 
     def _speed(self, delta):
         if not self.window:
@@ -887,7 +1289,13 @@ class BrowserApp:
                 border:'1px solid rgba(137,180,250,0.5)',
                 boxShadow:'0 4px 24px rgba(0,0,0,0.6)',
                 textAlign:'center',minWidth:'120px'}});
-                document.body.appendChild(o);}}
+                var fs=document.fullscreenElement||document.webkitFullscreenElement;
+                (fs||document.body).appendChild(o);}}
+            else{{
+                // 全屏播放时 OSD 要挂在全屏元素里才看得见（同 _osd 的处理）
+                var fsp=document.fullscreenElement||document.webkitFullscreenElement||document.body;
+                if(o.parentNode!==fsp)fsp.appendChild(o);
+            }}
             o.textContent='倍速: '+s+'x';o.style.opacity='1';
             clearTimeout(o._t);o._t=setTimeout(function(){{o.style.opacity='0';}},1000);
         }})();"""
@@ -923,40 +1331,116 @@ class BrowserApp:
 
     # ---- 窗口透明度（Windows API） ----
 
+    @staticmethod
+    def _hwnd_int(hwnd):
+        """把候选句柄转成 int（pythonnet 的 native.Handle 是 System.IntPtr），失败返回 None。"""
+        if not hwnd:
+            return None
+        try:
+            return hwnd.ToInt64() if hasattr(hwnd, "ToInt64") else int(hwnd)
+        except Exception:
+            return None
+
+    def _accept_hwnd(self, cand):
+        """候选句柄校验：活着 + 顶层窗口 + 标题就是主窗口标题；合格返回 int 句柄。
+
+        2026-10-18 实测踩坑：旧实现只判 `IsWindow`，于是认下了
+          * 刚被结束的旧实例残留的窗口（标题同为"跟跑助手"，`IsWindow` 当时还是 True，
+            几百毫秒后就被销毁）——日志 `窗口 HWND 已获取: 0x…` 记的就是它，
+            置顶验证拿这个死句柄去读 `WS_EX_TOPMOST` 永远读不到，反复误报"置顶最终未生效"；
+          * pythonnet 的 `IntPtr`（`isinstance(hwnd, int)` 判不出来，被整个跳过）；
+          * pywebview 另一个"空标题、不可见"的 WindowsForms 窗口（`native.Handle` 在
+            窗口重建后会指向它）——拿它当主窗口，透明度/穿透/几何/置顶全会打空。
+
+        注意**不要求可见**：Ctrl+H 是故意把主窗口藏起来的，藏起来以后仍然要能
+        找到它才能再显示回来（加过可见性校验，结果 Ctrl+H 之后所有 HWND 操作都摸不到窗口）。
+        """
+        hwnd = self._hwnd_int(cand)
+        if not hwnd:
+            return None
+        user32 = ctypes.windll.user32
+        # GetAncestor 默认返回 c_int 会把 64 位句柄截断，显式声明
+        user32.GetAncestor.restype = ctypes.c_void_p
+        user32.GetAncestor.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+        if not user32.IsWindow(hwnd):
+            return None
+        # 顶层窗口：根窗口就是它自己（排除 WebView2/控件之类的子窗口）
+        root = user32.GetAncestor(ctypes.c_void_p(hwnd), 2)  # GA_ROOT
+        if (int(root) if root else 0) != hwnd:
+            return None
+        title = ctypes.create_unicode_buffer(256)
+        user32.GetWindowTextW(hwnd, title, 256)
+        if title.value != self.MAIN_TITLE:
+            return None
+        return hwnd
+
+    def _hwnd_desc(self, hwnd):
+        """给日志用：句柄的类名/标题（排错时一眼看出拿错窗口）。"""
+        try:
+            h = self._hwnd_int(hwnd)
+            cls = ctypes.create_unicode_buffer(128)
+            title = ctypes.create_unicode_buffer(128)
+            ctypes.windll.user32.GetClassNameW(h, cls, 128)
+            ctypes.windll.user32.GetWindowTextW(h, title, 128)
+            vis = bool(ctypes.windll.user32.IsWindowVisible(h))
+            return f"class={cls.value!r} title={title.value!r} visible={vis}"
+        except Exception as e:
+            return f"<{e}>"
+
     def _get_hwnd(self):
-        """获取 pywebview 窗口的 HWND（带缓存，多方式兜底）。"""
-        if self._hwnd and ctypes.windll.user32.IsWindow(self._hwnd):
-            return self._hwnd
+        """获取 pywebview 窗口的 HWND（带缓存，多方式兜底）。
+
+        每个候选都要过 `_accept_hwnd`（活着 + 可见 + 顶层），不合格就继续兜底，
+        免得把几何/透明度/穿透/置顶打到错窗口或死句柄上。
+        """
+        cached = self._accept_hwnd(self._hwnd)
+        if cached:
+            return cached
         if not self.window:
             return None
-        # 方式1：pywebview 5.3+ native.Handle
+        # 方式1：FindWindowW 按标题精确查找。
+        # 2026-10-18 起把它提到首位：native.Handle 在启动瞬间指向的窗口会被 pywebview
+        # 重建一次（句柄换了、旧句柄很快失效），而按标题找到的始终是那扇真正可见的
+        # WindowsForms 窗口（多次实测：它是唯一的、可见的、顶层同标题窗口）。
         try:
-            native = self.window.native
-            if native:
-                for hattr in ("Handle", "handle", "hwnd", "native"):
-                    hwnd = getattr(native, hattr, None)
-                    if hwnd and isinstance(hwnd, int) and hwnd > 0:
-                        self._hwnd = hwnd
-                        return hwnd
-        except Exception:
-            pass
-        # 方式2：pywebview 内部属性（旧版本）
-        for attr in ("_gui", "gui", "_window"):
-            obj = getattr(self.window, attr, None)
-            if obj:
-                for hattr in ("hwnd", "handle", "native"):
-                    hwnd = getattr(obj, hattr, None)
-                    if hwnd and isinstance(hwnd, int) and hwnd > 0:
-                        self._hwnd = hwnd
-                        return hwnd
-        # 方式3：FindWindowW 按标题精确查找
-        try:
-            hwnd = ctypes.windll.user32.FindWindowW(None, "跟跑助手")
+            u = ctypes.windll.user32
+            u.FindWindowW.restype = ctypes.c_void_p   # 默认 c_int 会截断 64 位句柄
+            u.FindWindowW.argtypes = [ctypes.c_wchar_p, ctypes.c_wchar_p]
+            hwnd = self._accept_hwnd(u.FindWindowW(None, self.MAIN_TITLE))
             if hwnd:
+                if hwnd != self._hwnd:
+                    _logd(f"HWND 取到(FindWindowW): 0x{hwnd:X} {self._hwnd_desc(hwnd)}")
                 self._hwnd = hwnd
                 return hwnd
         except Exception:
             pass
+        # 方式2：pywebview 5.3+ native.Handle（pythonnet 返回 IntPtr，_accept_hwnd 里转 int）
+        try:
+            native = self.window.native
+            if native:
+                for hattr in ("Handle", "handle", "hwnd", "native"):
+                    cand = getattr(native, hattr, None)
+                    hwnd = self._accept_hwnd(cand)
+                    if hwnd:
+                        if hwnd != self._hwnd:
+                            _logd(f"HWND 取到({hattr}): 0x{hwnd:X} {self._hwnd_desc(hwnd)}")
+                        self._hwnd = hwnd
+                        return hwnd
+                    elif cand:
+                        _logd(f"HWND 候选不合格({hattr}): {self._hwnd_desc(cand)}")
+        except Exception as e:
+            _logd(f"HWND 方式2 异常: {e}")
+        # 方式3：pywebview 内部属性（旧版本）
+        for attr in ("_gui", "gui", "_window"):
+            obj = getattr(self.window, attr, None)
+            if obj:
+                for hattr in ("hwnd", "handle", "native"):
+                    hwnd = self._accept_hwnd(getattr(obj, hattr, None))
+                    if hwnd:
+                        if hwnd != self._hwnd:
+                            _logd(f"HWND 取到({attr}.{hattr}): 0x{hwnd:X} {self._hwnd_desc(hwnd)}")
+                        self._hwnd = hwnd
+                        return hwnd
         # 方式4：EnumWindows 枚举所有窗口模糊匹配。
         # 注意必须排除自身辅助窗口："跟跑助手 · 设置" / "跟跑助手 - 等待中"
         # / "跟跑助手 - 无响应" 都含"跟跑助手"，一旦被认成主窗口，
@@ -1222,25 +1706,71 @@ class BrowserApp:
                 ctypes.windll.user32.SendMessageW(hwnd, 0x0008, 0, 0)  # WM_KILLFOCUS
         self._update_clickthrough_ui()
 
+    # ---- 一键隐藏 / 显示窗口（同一个热键来回切） ----
+
+    def _toggle_visibility(self):
+        """隐藏整个窗口，再按一次原样回来。
+
+        只用 Win32（不经过 pywebview），所以任何线程都能调；隐藏期间
+        热键照常工作（RegisterHotKey 是系统级，与窗口可见性无关）。
+
+        隐藏前先存一次窗口状态：万一隐藏期间被强杀，位置也不会丢。
+        显示时用 SW_SHOWNOACTIVATE 不抢焦点（游戏在前台时不想被拽出去），
+        并重新压一次置顶；长时间隐藏后 WebView2 可能不再重画，故抖动
+        2px 强制刷新渲染表面（同 V1.0.6 白屏修复手法）。
+        """
+        hwnd = self._get_hwnd()
+        if not hwnd:
+            return
+        user32 = ctypes.windll.user32
+        SW_HIDE, SW_SHOWNOACTIVATE, SW_RESTORE = 0, 4, 9
+        try:
+            # 最小化的窗口 IsWindowVisible 也是 True，那种情况要"恢复"而不是"隐藏"，
+            # 否则按 Ctrl+H 会把最小化窗口再藏起来，看起来像热键失灵。
+            if user32.IsWindowVisible(hwnd) and not user32.IsIconic(hwnd):
+                self._save_window_state()
+                user32.ShowWindow(hwnd, SW_HIDE)
+                self._window_hidden = True
+                self._hidden_at = time.time()
+                _log("窗口已隐藏（Ctrl+H 再来一次可恢复）")
+            else:
+                if user32.IsIconic(hwnd):
+                    user32.ShowWindow(hwnd, SW_RESTORE)
+                else:
+                    user32.ShowWindow(hwnd, SW_SHOWNOACTIVATE)
+                # 显示后重新压一次置顶：必须走 UI 线程改 Form.TopMost——纯 Win32 的
+                # SetWindowPos(HWND_TOPMOST) 在 WinForms 下会被按 TopMost 状态回写（实测无效）。
+                if self._topmost_wanted:
+                    self._apply_topmost_async(True, source="隐藏后恢复")
+                hidden_for = time.time() - self._hidden_at if self._window_hidden else 0.0
+                self._window_hidden = False
+                _log(f"窗口已显示（已隐藏 {hidden_for:.1f}s）")
+                if hidden_for > 3 and not user32.IsZoomed(hwnd):
+                    rect = self._get_window_rect(hwnd)
+                    if rect:
+                        x, y, w, h = rect
+                        user32.MoveWindow(hwnd, x, y, w, h + 2, True)
+                        user32.MoveWindow(hwnd, x, y, w, h, True)
+                        _logd("显示后抖动 2px 以强制刷新 WebView2 表面")
+        except Exception as e:
+            _log(f"_toggle_visibility error: {e}")
+
     def _update_clickthrough_ui(self):
-        """同步左侧边栏穿透按钮的颜色状态。"""
+        """同步左侧边栏穿透按钮的颜色状态（后台执行，不阻塞热键 / Tk 线程）。"""
         if not self.window:
             return
         color = "#a6e3a1" if self._click_through else "#f38ba8"  # 绿=穿透，红=关闭
-        try:
-            self.window.evaluate_js(f"""(function(){{
-                var items=document.querySelectorAll('.gt-leftbar-item[data-action=\"toggle_click_through\"]');
-                items.forEach(function(btn){{
-                    btn.style.color='{color}';
-                    if({str(self._click_through).lower()}){{
-                        btn.classList.add('gt-clickthrough-active');
-                    }}else{{
-                        btn.classList.remove('gt-clickthrough-active');
-                    }}
-                }});
-            }})();""")
-        except Exception as e:
-            _logd(f"_update_clickthrough_ui error: {e}")
+        self._js_bg(f"""(function(){{
+            var items=document.querySelectorAll('.gt-leftbar-item[data-action=\"toggle_click_through\"]');
+            items.forEach(function(btn){{
+                btn.style.color='{color}';
+                if({str(self._click_through).lower()}){{
+                    btn.classList.add('gt-clickthrough-active');
+                }}else{{
+                    btn.classList.remove('gt-clickthrough-active');
+                }}
+            }});
+        }})();""")
 
     def _adj_opacity(self, direction):
         if not self.window:
@@ -1283,39 +1813,29 @@ class BrowserApp:
     def _inject_js(self, *args):
         if not self.window:
             return
-        try:
-            self.window.evaluate_js("""(function(){
-                if(window.__gt_injected)return;
-                window.__gt_injected=true;
-                document.addEventListener('click',function(e){
-                    var a=e.target.closest('a');
-                    if(a&&a.href&&!a.href.startsWith('#')&&!a.href.startsWith('mailto:')){
-                        e.preventDefault();window.location.href=a.href;
-                    }},true);
-                window.open=function(u){if(u){window.location.href=u;return null;}return null;};
-                // ===== 默认倍速保护：视频加载时自动重置为 1.0x =====
-                function resetVideoSpeed(){
-                    var vs=document.querySelectorAll('video');
-                    for(var i=0;i<vs.length;i++){
-                        var v=vs[i];
-                        if(v.playbackRate!==1.0){
-                            v.playbackRate=1.0;
-                            //console.log('[跟跑浏览器] 倍速已重置为 1.0x');
-                        }
-                    }
-                }
-                resetVideoSpeed();
-                // 监听新视频元素和播放状态变化
-                var obs=new MutationObserver(function(){resetVideoSpeed();});
-                obs.observe(document.body,{childList:true,subtree:true});
-                setInterval(resetVideoSpeed,3000);
-                document.addEventListener('loadedmetadata',function(e){
-                    if(e.target.tagName==='VIDEO')resetVideoSpeed();
-                },true);
-            })();""")
-            _logd("_inject_js 成功（含默认倍速保护）")
-        except Exception as e:
-            _logd(f"_inject_js error: {e}")
+        self._js_bg("""(function(){
+            if(window.__gt_injected)return;
+            window.__gt_injected=true;
+            document.addEventListener('click',function(e){
+                var a=e.target.closest('a');
+                if(a&&a.href&&!a.href.startsWith('#')&&!a.href.startsWith('mailto:')){
+                    e.preventDefault();window.location.href=a.href;
+                }},true);
+            window.open=function(u){if(u){window.location.href=u;return null;}return null;};
+            // ===== 默认倍速：只在"新视频开始加载"时归一到 1.0x =====
+            // 不能用 MutationObserver / setInterval 反复扫描重置：B 站等站点每秒
+            // 都在改 DOM，那样会在用户按下倍速热键后不到一秒把 playbackRate 抹回
+            // 1.0，表现出来就是"倍速热键没反应、永远只有 1.0x"。
+            // 这里只认"换了一段媒体"的信号（loadstart / loadedmetadata），
+            // 用户手动调出来的倍速不会再被覆盖。
+            function resetVideoSpeed(e){
+                var v=e.target;
+                if(v&&v.tagName==='VIDEO')v.playbackRate=1.0;
+            }
+            document.addEventListener('loadstart',resetVideoSpeed,true);
+            document.addEventListener('loadedmetadata',resetVideoSpeed,true);
+        })();""")
+        _logd("_inject_js 已投递（默认倍速仅在新视频加载时归一）")
 
     def _on_new_window(self, url):
         _log(f"new_window 拦截: {url}")
@@ -1325,8 +1845,169 @@ class BrowserApp:
             pass
         return False
 
+    # ---- 强制置顶（Ctrl+P 切换；侧栏 📌 按钮 / 设置勾选同一状态） ----
+
+    def _set_topmost_now(self, on):
+        """把置顶/取消置顶投递到 **WinForms UI 线程**执行（`Control.Invoke`）。
+
+        为什么只能这么做（2026-10-18 探针 1~9 + 用户两次"未响应"现场）：
+          * 纯 Win32 `SetWindowPos` 自己升/降：都被 WinForms 按自己的 TopMost 状态回写掉
+            （托管态=False 时升不上去，托管态=True 时降不下来）；
+          * 从**任何非 UI 线程**（热键线程/Tk 线程/JS 桥的 `_call` 线程/我起的 TopMost 线程）
+            写 `Form.TopMost` / `window.on_top`：跨线程改 .NET 属性，页面加载时
+            消息循环死锁 → 窗口"未响应"（V1.0.7 踩过，这次又踩了一遍）；
+          * 经页面 JS 桥也不行：pywebview 的桥回调跑在它自己的 `_call` 线程上，
+            **不是** UI 线程（实测 ident 与主线程不同）；
+          * 所以只有 `Control.Invoke(Action)` 这一条：委托在独立模块 `topmost_ui` 里
+            （放 `__main__` 会让打包版关窗退不出去），执行时确实在 UI 线程上。
+        配方（探针 6/8）：单发一次只改样式位、窗口不进置顶带，要走一次真实翻转
+        `True` →0.3s→ `False` →0.3s→ `True`；关掉则 `False` 一步。
+        """
+        if not self.window:
+            return False
+        try:
+            import topmost_ui
+            native = self.window.native
+        except Exception as e:
+            _logd(f"置顶跳过（拿不到窗口对象/模块）: {e}")
+            return False
+        seq = ((True, 0.3), (False, 0.3), (True, 0.0)) if on else ((False, 0.0),)
+        for value, gap in seq:
+            try:
+                topmost_ui.set_topmost(native, value)
+            except Exception as e:
+                _logd(f"置顶投递失败({value}): {e}")
+                return False
+            if gap:
+                time.sleep(gap)
+        return True
+
+    @staticmethod
+    def _in_topmost_band(hwnd):
+        """窗口是否真的落在"置顶带"里（只看样式位会漏掉"位设上了但没被抬升"的假置顶）。
+
+        判据：按 z 序枚举可见顶层窗口，找到第一个"非置顶"窗口 W（=普通带的最前面）；
+        本窗口排在 W 前面才算在置顶带里。
+        """
+        WS_EX_TOPMOST = 0x8
+        hwnd = BrowserApp._hwnd_int(hwnd)  # 兼容 pythonnet IntPtr
+        seen = []
+        user32 = ctypes.windll.user32
+        EnumProc = ctypes.WINFUNCTYPE(ctypes.c_bool,
+                                      ctypes.wintypes.HWND, ctypes.wintypes.LPARAM)
+
+        def cb(h, _):
+            if user32.IsWindowVisible(h):
+                seen.append((h, bool(user32.GetWindowLongW(h, -20) & WS_EX_TOPMOST)))
+            return True
+        user32.EnumWindows(EnumProc(cb), 0)
+        for h, tm in seen:
+            if h == hwnd:
+                return True
+            if not tm:
+                return False
+        return False
+
+    def _verify_topmost(self, hwnd, want, tries=8, gap=0.2):
+        """确认置顶状态：开=样式位 + 真的在置顶带；关=样式位已清。"""
+        WS_EX_TOPMOST = 0x8
+        for _ in range(max(1, tries)):
+            ex = ctypes.windll.user32.GetWindowLongW(hwnd, -20)
+            has_bit = bool(ex & WS_EX_TOPMOST)
+            if want and has_bit:
+                if not ctypes.windll.user32.IsWindowVisible(hwnd):
+                    return True   # 被 Ctrl+H 藏着的窗口不在任何 z 序带里，只认样式位
+                if self._in_topmost_band(hwnd):
+                    return True
+            if (not want) and not has_bit:
+                return True
+            time.sleep(gap)
+        return False
+
+    def _apply_topmost_async(self, on=True, source=""):
+        """把置顶设置丢到后台线程执行——绝不阻塞热键线程 / Tk 线程 / 事件回调。
+
+        真正动手的是 `_set_topmost_now`（Control.Invoke 投递到 WinForms UI 线程改 `Form.TopMost`）。
+        这里负责：先快速核一下现状（已经是想要的状态就什么都不做，避免每次页面加载都折腾），
+        需要改才投递 → 读回「样式位 + 置顶带」验证 → 失败隔 3 秒重试几次。
+        """
+        if not self.window:
+            return
+        tag = f"（{source}）" if source else ""
+
+        def _work():
+            hwnd = self._get_hwnd()
+            if not hwnd:
+                _logd(f"置顶跳过：拿不到 HWND{tag}")
+                return
+            if self._verify_topmost(hwnd, on, tries=1):
+                _logd(f"置顶状态已经是{'开' if on else '关'}{tag}，无需操作")
+                return
+            self._set_topmost_now(on)
+            if self._verify_topmost(hwnd, on):
+                _log(f"置顶{'已生效' if on else '已取消'}{tag}")
+                return
+            for i in range(3):
+                time.sleep(3)
+                self._set_topmost_now(on)
+                if self._verify_topmost(hwnd, on):
+                    _log(f"置顶{'已生效' if on else '已取消'}{tag}（重试 {i + 1} 次后成功）")
+                    return
+            _log(f"警告：置顶{'设置' if on else '取消'}最终未生效{tag}——"
+                 f"hwnd=0x{hwnd:X} {self._hwnd_desc(hwnd)} "
+                 f"位={bool(ctypes.windll.user32.GetWindowLongW(hwnd, -20) & 0x8)} "
+                 f"在置顶带={self._in_topmost_band(hwnd)}；窗口能正常用但不在最上层"
+                 "（如果前台有独占全屏程序，切回桌面后可再按一次 Ctrl+P）")
+
+        try:
+            threading.Thread(target=_work, daemon=True, name="TopMost").start()
+        except Exception as e:
+            _logd(f"启动置顶线程失败: {e}")
+
+    def _toggle_topmost(self):
+        """切换"强制置顶"：让窗口始终压在最上层。"""
+        self._topmost_wanted = not self._topmost_wanted
+        self.config["topmost"] = self._topmost_wanted
+        self._write_config(self.config)
+        status = "开启" if self._topmost_wanted else "关闭"
+        _log(f"强制置顶 {status}")
+        if self._window_ready:
+            self._osd(f"强制置顶：{status}")
+        self._apply_topmost_async(self._topmost_wanted, source="热键切换")
+        self._update_topmost_ui()
+
+    def _update_topmost_ui(self):
+        """同步左侧边栏置顶按钮的颜色状态（后台执行，不阻塞任何线程）。"""
+        if not self.window:
+            return
+        color = "#a6e3a1" if self._topmost_wanted else "#f38ba8"  # 绿=置顶中，红=未置顶
+        self._js_bg(f"""(function(){{
+            var items=document.querySelectorAll('.gt-leftbar-item[data-action="toggle_topmost"]');
+            items.forEach(function(btn){{
+                btn.style.color='{color}';
+                if({str(self._topmost_wanted).lower()}){{
+                    btn.classList.add('gt-topmost-active');
+                }}else{{
+                    btn.classList.remove('gt-topmost-active');
+                }}
+            }});
+        }})();""")
+
     def _on_loaded(self):
         """页面加载完成后重新注入横条。"""
+        # 页面加载完成 → 控制器已建好，这时才是安全的置顶时机（也规避 WebView2 issue #486）。
+        # 只起后台线程：回调里绝不做 sleep、也不直接碰 .NET 属性（会把消息循环卡死）；
+        # 需要改 Form.TopMost 时统一交给 _set_topmost_now（后台线程里发 Invoke，不阻塞任何人；
+        # 委托实现在独立模块 topmost_ui 里——放 __main__ 会让打包版关窗退不出去）。
+        if self._topmost_wanted:
+            self._apply_topmost_async(True, source="页面加载完成")
+        # 页面真加载出来了 → 清掉"刚重启过"标记，之后若再黑窗还能自动重启
+        try:
+            if _RESTART_MARKER.exists():
+                _RESTART_MARKER.unlink()
+                _logd("已清除自动重启标记（页面加载成功）")
+        except Exception:
+            pass
         if hasattr(self, '_page_timer') and self._page_timer:
             self._page_timer.cancel()
             self._page_timer = None
@@ -1345,6 +2026,19 @@ class BrowserApp:
         # 也不再加 WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS 强制 GPU 加速
         # （部分显卡驱动下会导致 exe 内 WebView2 渲染挂起 → 黑屏）。
         _log(f"WebView2 数据目录: {os.environ.get('WEBVIEW2_USER_DATA_FOLDER')}")
+        _log(f"配置文件: {self.CONFIG_FILE}")
+        if _PYI_LEFTOVER:
+            _logd(f"已清除 PyInstaller 继承的解压目录变量 {_PYI_LEFTOVER}（保证重启的实例自己重新解压）")
+
+        # 解压包自检：单文件 exe 的解压目录被杀软扫描打断时会出现缺文件，
+        # 表现为 .NET 运行时/WebView2 起不来（黑窗或"启动失败"弹窗）。
+        # 缺文件就先走自愈重试（重试会重新解压一份干净的）。
+        _missing = _check_runtime_files()
+        if _missing:
+            _log(f"启动包解压不完整，缺少: {', '.join(_missing)}")
+            if _try_self_heal("启动包解压不完整"):
+                time.sleep(0.5)
+                os._exit(0)
 
         js_api = JsApi()
         try:
@@ -1357,7 +2051,20 @@ class BrowserApp:
             if self._lock_ratio and not self.config.get("window_state"):
                 _init_w, _init_h = self._ratio_size(_init_w, _init_h)
 
-            # 直接传入目标网址，使用深色背景替代加载页（防止白屏闪烁）
+            # 全屏游戏/独占全屏状态下建 WebView2 会失败 → 先等桌面恢复（见 _wait_for_normal_desktop）
+            _wait_for_normal_desktop()
+
+            # 置顶时机：**建窗时**就按当前开关设置（见下面 _on_top_now）。
+            # 历史教训：以前默认 deferred（建普通窗口，加载后再改 TopMost）——
+            #   * 纯 Win32 SetWindowPos 会被 WinForms 按自己的状态回写，等于没设；
+            #   * 从后台线程写 window.on_top / Form.TopMost 会让消息循环死锁（"未响应"）。
+            # 建窗时设置是唯一既不碰跨线程 .NET、又不依赖运行时改属性的路子。
+            # 建窗就按当前开关设置 TopMost：这是唯一不碰跨线程 .NET 的置顶方式，
+            # 也是"以前一直能用"的那种行为（旧 deferred 模式靠加载后再改属性，
+            # 那条路要么被 WinForms 回写、要么把消息循环卡死）。
+            # 注意 webview2 issue #486（TopMost + 管理员权限 → 黑窗）只在这个组合下出现，
+            # V1.0.7 起程序已不再自行提权重启，普通权限/管理员手动运行都正常。
+            _on_top_now = bool(self._topmost_wanted)
             self.window = pywebview.create_window(
                 "跟跑助手",
                 url=_homepage,              # 直接传入目标网址
@@ -1365,9 +2072,10 @@ class BrowserApp:
                 width=_init_w,
                 height=_init_h,
                 min_size=(400, 300),
-                on_top=True,                # 置顶：构造参数在 Form 初始化(GUI线程)设 TopMost，安全且持久
+                on_top=_on_top_now,         # 建窗即按"强制置顶"开关设置（这是唯一不碰跨线程 .NET 的置顶方式）
                 js_api=js_api,
             )
+            _log(f"强制置顶={'开' if _on_top_now else '关'}（建窗时设置 TopMost）")
         except Exception as e:
             _log(f"创建 WebView2 窗口失败: {e}")
             _messagebox_w("启动失败",
@@ -1462,9 +2170,8 @@ class BrowserApp:
             # 恢复窗口状态（锁定比例开启时按 16:9 修正尺寸）
             self._restore_window_state()
 
-            # 置顶：已通过 create_window(on_top=True) 在 Form 初始化(GUI线程)设置，
-            # 这里不再用 Win32 SetWindowPos 或 window.on_top（后者跨线程会死锁，
-            # 前者设置的 WS_EX_TOPMOST 会被 .NET 按 TopMost=False 清掉）。
+            # 置顶已经在建窗时设置好了（on_top=_on_top_now）。运行中改置顶（Ctrl+P）
+            # 由 _set_topmost_now → Control.Invoke 投递到 UI 线程改属性（见该函数注释）。
 
             # 重放缓存中的非 JS 操作（穿透/透明度）
             with self._pending_lock:
@@ -1472,7 +2179,7 @@ class BrowserApp:
                 self._pending_actions.clear()
             for action in pending:
                 if action in ("adjust_opacity_up", "adjust_opacity_down",
-                              "toggle_click_through"):
+                              "toggle_click_through", "toggle_topmost"):
                     _log(f"重放（HWND 就绪）: {action}")
                     self._dispatch(action)
 
@@ -1494,12 +2201,19 @@ class BrowserApp:
                 on_start,
                 private_mode=False,
                 storage_path=_WB2_DATA_DIR,
+                # 窗口图标：不传的话源码模式会显示 pythonw.exe 的 Python 图标
+                icon=_icon_file(),
             )
         except Exception as e:
             # 取消超时定时器（如果有的话）
             if _start_timeout[0]:
                 _start_timeout[0].cancel()
             _log(f"WebView2 启动失败: {e}")
+            # .NET 运行时建不起来 / WebView2 起不来，都先走自愈重试，
+            # 别直接甩一个"请确保已安装 WebView2 Runtime"的框给用户
+            if _try_self_heal(f"WebView2 启动失败（{e}）"):
+                time.sleep(0.5)
+                os._exit(0)
             _messagebox_w("启动失败",
                 f"WebView2 启动时发生错误。\n请确保已安装 WebView2 Runtime。\n\n错误: {e}",
                 MB_OK | MB_ICONERROR | MB_TOPMOST)
@@ -1548,7 +2262,7 @@ def tkinter_thread(app):
     _timeout_btn = [None]
     _window_check_count = [0]
 
-    def _poll():
+    def _poll_body():
         nonlocal settings_win
 
         # 检测窗口是否长时间未就绪，显示退出按钮
@@ -1671,21 +2385,24 @@ def tkinter_thread(app):
                     _last_open_settings[0] = _now
                     if settings_win is not None:
                         try:
-                            if settings_win.winfo_exists():
+                            # 只有"Tk 认为在、OS 层面也真在"才算已打开；
+                            # 僵尸窗口（外框被销毁）落到下面走清理 + 重建
+                            if settings_win.winfo_exists() and _settings_window_alive(settings_win):
+                                settings_win.deiconify()
                                 settings_win.lift()
                                 settings_win.focus_force()
                                 continue
                         except Exception:
-                            settings_win = None
-                    # 双路径兜底清理：销毁所有"跟跑助手 · 设置"窗口（保留 keep_win）
+                            pass
+                        settings_win = None
+                    # 兜底清理：销毁所有"跟跑助手 · 设置"窗口（保留 keep_win）
                     # 路径 1: tk 优雅销毁；路径 2: Win32 DestroyWindow 强制销毁
                     # （tk 状态混乱时 title()/destroy() 抛异常，Win32 路径仍能清理）
                     _purged = _purge_settings_windows(settings_win, root)
                     if _purged:
                         _log(f"已清 {_purged} 个跟跑助手 · 设置 窗口")
-                    if app.is_settings_opened:
-                        _logd("tkinter: 设置窗口已打开，跳过本次创建")
-                        continue
+                    # 走到这里 = 没有"活着的"设置窗口（可能刚清理掉脏状态），
+                    # 这一轮必须真建一个新窗口，否则会出现"点了没反应、设置再也打不开"
                     app.is_settings_opened = True
                     try:
                         settings_win = _build_settings(
@@ -1722,8 +2439,21 @@ def tkinter_thread(app):
                 _log(f"_poll 处理 action 异常: {e}")
         # 检查 seek 合并是否到期（在 tkinter 线程执行，避免在 Timer 线程调 evaluate_js）
         if app._seek_flush_scheduled and time.time() >= app._seek_flush_scheduled:
-            app._flush_seek()
-        root.after(25, _poll)
+            try:
+                app._flush_seek()
+            except Exception as e:
+                _logd(f"_flush_seek error: {e}")
+
+    def _poll():
+        # 轮询是"设置窗口 / 穿透 / 快进合并 / 退出"这些动作的唯一执行入口。
+        # body 里万一有没预料到的异常也不能让 root.after 断链——一旦断链，UI 侧从此
+        # 完全不响应，表现就是"设置打不开、穿透不生效、其他快捷键像失灵"。
+        try:
+            _poll_body()
+        except Exception as e:
+            _log(f"_poll 异常（已兜住，轮询继续）: {e}")
+        finally:
+            root.after(25, _poll)
 
     root.after(25, _poll)
     root.mainloop()
@@ -1929,7 +2659,8 @@ def _purge_settings_windows(keep_win, tk_root, title="跟跑助手 · 设置"):
     keep_hwnd = 0
     if keep_win is not None:
         try:
-            keep_hwnd = keep_win.winfo_id()
+            # winfo_id() 是 Tk 客户端子窗口，EnumWindows 看到的是外框，要取 GetParent 才对得上
+            keep_hwnd = ctypes.windll.user32.GetParent(keep_win.winfo_id()) or keep_win.winfo_id()
         except Exception:
             keep_hwnd = 0
     # 路径 1：tk 优雅销毁
@@ -1944,7 +2675,21 @@ def _purge_settings_windows(keep_win, tk_root, title="跟跑助手 · 设置"):
         except Exception:
             continue
         try:
-            if not w.winfo_exists() or w.title() != title:
+            if not w.winfo_exists():
+                continue
+        except Exception:
+            continue
+        # 僵尸窗口：外框已经被销毁、Tk 还留着记录。这种窗口 title() 读出来是空串，
+        # 按标题筛会被漏掉，必须单独判死并销毁，否则"设置窗口已打开"状态永远清不掉。
+        if not _settings_window_alive(w):
+            try:
+                w.destroy()
+                purged += 1
+            except Exception:
+                pass
+            continue
+        try:
+            if w.title() != title:
                 continue
         except Exception:
             continue
@@ -1985,8 +2730,88 @@ def _purge_settings_windows(keep_win, tk_root, title="跟跑助手 · 设置"):
     return purged
 
 
+def _settings_window_alive(win):
+    """设置窗口在 OS 层面是否还活着。
+
+    Tk 的 winfo_exists() 对"外框已被 Win32 销毁"的僵尸窗口仍返回真；只信它会让
+    "设置窗口已打开"的状态永远成立，之后再点设置热键/侧栏按钮就毫无反应。
+    winfo_id() 给的是 Tk 客户端子窗口，外框要用 GetParent 取。
+    """
+    try:
+        wid = win.winfo_id()
+        wrapper = ctypes.windll.user32.GetParent(wid) or wid
+        return bool(ctypes.windll.user32.IsWindow(wrapper)
+                    and ctypes.windll.user32.IsWindow(wid))
+    except Exception:
+        return False
+
+
+def _settings_position(app, ww, wh):
+    """设置窗口落点：居中在**主窗口所在那块屏幕**上（贴着主窗口出现）。
+
+    老写法固定按主屏(SM_CXSCREEN)居中：主窗口放副屏时，设置窗口会跑到另一块显示器上，
+    看着就是"设置窗和主窗口脱离、卡在（主屏）左上角"。现在按主窗口所在显示器的工作区
+    居中，并夹回工作区内，避免跑到屏幕外或压住任务栏。
+    """
+    user32 = ctypes.windll.user32
+    work = None
+    hwnd = None
+    try:
+        hwnd = app._get_hwnd()
+    except Exception:
+        hwnd = None
+
+    if hwnd:
+        try:
+            class MONITORINFO(ctypes.Structure):
+                _fields_ = [
+                    ("cbSize", ctypes.wintypes.DWORD),
+                    ("rcMonitor", ctypes.wintypes.RECT),
+                    ("rcWork", ctypes.wintypes.RECT),
+                    ("dwFlags", ctypes.wintypes.DWORD),
+                ]
+            MONITOR_DEFAULTTONEAREST = 2
+            hmon = user32.MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
+            if hmon:
+                mi = MONITORINFO()
+                mi.cbSize = ctypes.sizeof(MONITORINFO)
+                if user32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
+                    work = (int(mi.rcWork.left), int(mi.rcWork.top),
+                            int(mi.rcWork.right - mi.rcWork.left),
+                            int(mi.rcWork.bottom - mi.rcWork.top))
+        except Exception:
+            work = None
+    if not work:
+        work = (0, 0, user32.GetSystemMetrics(0), user32.GetSystemMetrics(1))
+
+    target = None
+    try:
+        if hwnd:
+            rect = app._get_window_rect(hwnd)
+            if rect and rect[2] > 1 and rect[3] > 1:
+                target = (rect[0] + rect[2] // 2, rect[1] + rect[3] // 2)
+    except Exception:
+        target = None
+    if target is None:
+        target = (work[0] + work[2] // 2, work[1] + work[3] // 2)
+
+    px = target[0] - ww // 2
+    py = target[1] - wh // 2
+    wx, wy, w_area, h_area = work
+    px = max(wx, min(px, wx + w_area - ww))
+    py = max(wy, min(py, wy + h_area - wh))
+    return int(px), int(py)
+
+
 def _build_settings(tk_root, app, on_close_callback):
     win = tk.Toplevel(tk_root)
+    # 先藏起来把内容全部建好，最后一步再定位 + 显示（见 _populate_settings 末尾）。
+    # 老写法是"先映射（默认落点常在屏幕左上角）→ 再 update_idletasks → 再 geometry 挪走"，
+    # 中间任何一步被打断，窗口就停在左上角且半白，看着就是"设置卡死在左上角"。
+    try:
+        win.withdraw()
+    except Exception:
+        pass
     try:
         _populate_settings(win, tk_root, app, on_close_callback)
     except Exception:
@@ -2006,8 +2831,8 @@ def _populate_settings(win, tk_root, app, on_close_callback):
     win.attributes("-topmost", True)
     win.protocol("WM_DELETE_WINDOW", on_close_callback)
     try:
-        ico = os.path.join(_APP_DIR, "icon.ico")
-        if os.path.exists(ico):
+        ico = _icon_file()
+        if ico:
             win.iconbitmap(ico)
     except Exception:
         pass
@@ -2100,6 +2925,14 @@ def _populate_settings(win, tk_root, app, on_close_callback):
     gen_vars["top_bar_auto_hide"]   = var_auto_hide
     gen_vars["lock_aspect_ratio"]   = var_lock_ratio
 
+    # 强制置顶（可在运行中按热键切换；这里改的是"下次启动时的默认状态"并立即生效）
+    var_topmost = tk.BooleanVar(value=app.config.get("topmost", DEFAULT_CONFIG["topmost"]))
+    _topmost_hk = app.config.get("hotkeys", {}).get(
+        "toggle_topmost", DEFAULT_CONFIG["hotkeys"]["toggle_topmost"])
+    _chk(tab_gen, f"窗口始终置顶（强制置顶，{app._format_hotkey_display(_topmost_hk)} 可随时切换）",
+         var_topmost).grid(row=sep_row + 5, column=0, columnspan=2, sticky="w", pady=2)
+    gen_vars["topmost"] = var_topmost
+
     # 热键
     ttk.Label(tab_hk, text="热键绑定", style="Head.TLabel").grid(
         row=0, column=0, columnspan=2, sticky="w", pady=(0, 14))
@@ -2117,6 +2950,8 @@ def _populate_settings(win, tk_root, app, on_close_callback):
         "browser_back":        "浏览器后退",
         "toggle_top_bar":      "显示/隐藏横条",
         "toggle_click_through": "切换鼠标穿透",
+        "toggle_visibility":   "隐藏/显示窗口",
+        "toggle_topmost":      "强制置顶(开/关)",
     }
     hk_recorders = {}
     hk_cfg = app.config.get("hotkeys", DEFAULT_CONFIG["hotkeys"])
@@ -2145,12 +2980,17 @@ def _populate_settings(win, tk_root, app, on_close_callback):
     ).pack(side="right")
 
     win.update_idletasks()
-    sw, sh = win.winfo_screenwidth(), win.winfo_screenheight()
-    ww, wh = win.winfo_width(), win.winfo_height()
-    win.geometry(f"{ww}x{wh}+{(sw - ww) // 2}+{(sh - wh) // 2}")
+    # 此时窗口还是隐藏状态：winfo_width/height 给的是 Tk 的初始尺寸(200x200)，
+    # 布局算出来的真实尺寸要用 winfo_reqwidth/reqheight（即客户端尺寸）。
+    ww, wh = win.winfo_reqwidth(), win.winfo_reqheight()
+    if ww <= 1 or wh <= 1:
+        ww, wh = win.winfo_width(), win.winfo_height()
+    px, py = _settings_position(app, ww, wh)
+    win.geometry(f"{ww}x{wh}+{px}+{py}")
+    win.deiconify()          # 位置定好之后再显示，避免"先在默认落点露一下再挪走"
     win.lift()
     win.focus_force()
-    _log("创建设置窗口")
+    _log(f"创建设置窗口（几何 {ww}x{wh}+{px}+{py}）")
     return win
 
 
@@ -2182,6 +3022,8 @@ def _save_settings(win, gen_vars, hk_recorders, app, on_close_callback):
         "opacity_levels": opacity_levels,
         "show_top_bar":      bool(gen_vars["show_top_bar"].get()),
         "top_bar_auto_hide":  bool(gen_vars["top_bar_auto_hide"].get()),
+        # 窗口置顶开关要原样带回：new_cfg 是"整份替换"，漏掉的键会被默认值顶掉
+        "topmost":           bool(gen_vars["topmost"].get()),
         "hotkeys": hotkeys,
     }
     app._apply_config(new_cfg)
@@ -2234,17 +3076,14 @@ if __name__ == "__main__":
         except Exception:
             return False
 
-    if not is_admin():
-        ret = _messagebox_w("权限", "建议管理员运行，热键更稳定。是否以管理员身份重新启动？",
-                           MB_YESNO | MB_ICONQUESTION | MB_TOPMOST)
-        if ret == 6:  # IDYES
-            result = ctypes.windll.shell32.ShellExecuteW(
-                None, "runas", sys.executable, subprocess.list2cmdline(sys.argv[1:]), None, 1
-            )
-            if result <= 32:  # ShellExecuteW 失败（如用户取消UAC、组策略阻止等）
-                _log(f"管理员提权未成功（返回值 {result}），继续以当前权限运行")
-            else:
-                sys.exit()
+    # 注意：v1.0.7 起不再弹"是否以管理员身份重新启动"。
+    # 理由：热键走的是 RegisterHotKey（系统级），非管理员同样全局生效（连游戏全屏、
+    # 管理员窗口上都能触发）；而那个"提权重启"会让同一次启动变成**两个实例**
+    # （非提权实例 + UAC 之后的提权实例），现场实测里"Failed to remove temporary
+    # directory"、启动慢、偶发缺文件/黑屏全都出现在这条路径上（用户的启动=双击走这里，
+    # 我的测试=本来就是管理员不走这里）。想以管理员运行的用户，自己右键以管理员身份运行即可。
+    _log("权限：%s（热键用 RegisterHotKey，非管理员同样全局生效，不再自动提权重启）"
+         % ("管理员" if is_admin() else "普通用户"))
 
     # 全局互斥锁：使用系统级 Mutex 精准判断程序是否真正在运行
     # 崩溃的进程会自动释放内核对象，不会导致新实例误判
@@ -2260,6 +3099,16 @@ if __name__ == "__main__":
 
     # 必须保持对 mutex 的引用，防止被 Python 垃圾回收机制销毁
     _ = _app_mutex
+    # 自愈重启要用到句柄（先释放锁再开新实例），这里交给模块级变量保管
+    _app_mutex_handle = _app_mutex
+
+    # 自愈重启后的这一次启动：先等几秒再开窗，让上一个进程（及其 WebView2 子进程）
+    # 彻底退出、也让杀软扫完这次解压包。正常启动没有重启标记，这里不会等待。
+    _retry_attempt, _retry_age = _read_retry_state()
+    _retry_delay = _retry_startup_delay()
+    if _retry_delay > 0:
+        _log(f"检测到这是自愈后的重试（第 {_retry_attempt} 次），等待 {_retry_delay:.0f} 秒再创建窗口")
+        _notify_retry(_retry_attempt, _retry_delay)
 
     app = BrowserApp()
 
